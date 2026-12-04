@@ -1,0 +1,63 @@
+name: MRL Alert Lite
+
+on:
+  workflow_dispatch:
+    inputs:
+      teams_test:
+        description: Send connectivity test only
+        type: boolean
+        default: false
+
+  schedule:
+    - cron: '30 2 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mrl-alert-lite
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install OCR dependencies
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin
+
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run automated tests
+        run: python -m unittest -v
+
+      - name: Configure Git
+        run: |
+          git config user.name 'MRL Alert Lite Bot'
+          git config user.email 'mrl-alert-lite@users.noreply.github.com'
+
+      - name: Monitor and notify
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          FSSAI_COMPENDIUM_URL: ${{ vars.FSSAI_COMPENDIUM_URL }}
+          TEAMS_TEST: ${{ inputs.teams_test }}
+        run: |
+          if [ "$TEAMS_TEST" = "true" ]; then
+            python alert.py --test
+          else
+            python alert.py
+          fi
