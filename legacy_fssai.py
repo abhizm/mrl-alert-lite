@@ -72,3 +72,14 @@ def comparison_key(r):
     if vals[0] == "fenvalerate" and vals[2] == "f at soluble residue":
         vals[2] = "fat soluble residue"
     return tuple(vals)
+
+
+def classify_document(title, text):
+    """Conservative document triage; never certify a legal revision."""
+    from legacy_eu import classify_pdf
+    relevant, category, publication, effective = classify_pdf(title, text)
+    combined = title + ' ' + text
+    relevant = relevant or bool(re.search(r'\bMRLs?\b|maximum\s+residue\s+limits?|residue\s+limits?', combined, re.I))
+    if re.search(r'\bdraft\b|मसौदा|प्रारूप', title, re.I):
+        category = 'Draft candidate'
+    return relevant, category, publication, effective

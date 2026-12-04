@@ -49,24 +49,15 @@ def pdf(url):
     return data
 
 def fssai_source():
-    r=get(DISCOVERY,FH); urls={urljoin(r.url,a['href']) for a in BeautifulSoup(r.text,'html.parser').select('a[href]') if re.search(r'comp[^/]*contaminant[^/]*\.pdf$',urlsplit(a['href']).path,re.I)}
-    if not urls:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            b=p.chromium.launch(); page=b.new_page(); page.goto(DISCOVERY,timeout=60000); page.wait_for_timeout(4000)
-            urls={urljoin(page.url,a['href']) for a in BeautifulSoup(page.content(),'html.parser').select('a[href]') if re.search(r'comp[^/]*contaminant[^/]*\.pdf$',urlsplit(a['href']).path,re.I)}; b.close()
-    urls={u for u in urls if urlsplit(u).hostname in FH}
-    # Never guess which edition is legally current. Explicit override after review.
+    # A pinned official PDF is a historical observation, not a current legal baseline.
     selected=os.getenv('FSSAI_COMPENDIUM_URL') or SEED
-    if selected not in urls: raise ValueError('Selected compendium not found on official listing; edition review required')
-    if urls-{selected}: raise ValueError('Multiple compendium links; edition selection requires review')
     data=pdf(selected); issues=[]
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'source.pdf'; p.write_bytes(data); rows=fssai.extract_compendium(p,issues)
     if issues or len(rows)<1000: raise ValueError('Unsupported or incomplete FSSAI table')
     g={}
     for r in rows:
-        k=canonical(fssai.comparison_key(r)); v={x:r[x] for x in ('mrl','qualifier','unit','residue_definition','subgroup')}; item=g.setdefault(k,dict(pesticide=r['pesticide'],commodity=r['commodity'],unit=r['unit'],source=selected,effective_date='Unknown; verify Gazette',variants=[]))
+        k=canonical(fssai.comparison_key(r)); v={x:r[x] for x in ('mrl','qualifier','unit','residue_definition','subgroup')}; item=g.setdefault(k,dict(pesticide=r['pesticide'],commodity=r['commodity'],unit=r['unit'],source=selected,effective_date='Unknown; historical compendium reference only; verify Gazette',variants=[]))
         if v not in item['variants']: item['variants'].append(v)
     for v in g.values(): v['variants'].sort(key=canonical); v['mrl']=' | '.join(sorted({r['mrl'] for r in v['variants']}))
     return g
@@ -88,7 +79,7 @@ def document_source(name,url):
                     text=subprocess.run(['tesseract',str(img)+'.png','stdout','-l','eng+hin'],check=True,timeout=120,capture_output=True,text=True).stdout
                 if not text.strip(): raise ValueError('Unreadable FSSAI PDF page')
                 pages.append(text)
-        relevant,category,pub,eff=eu.classify_pdf(title,'\n'.join(pages))
+        relevant,category,pub,eff=fssai.classify_document(title,'\n'.join(pages))
         out[u]=dict(reference=title,source=u,sha256=hashlib.sha256(data).hexdigest(),relevant=relevant,category=category,publication=pub,effective_date=eff or 'Unknown')
     return out
 
@@ -106,6 +97,9 @@ def observe(name,fetch,ledger,root=ROOT,documents=False):
         reason=str(e)[:350] if isinstance(e,ValueError) else type(e).__name__
         health(ledger,name,reason); return
     health(ledger,name,None)
+    if documents and old:
+        # Keep previously seen documents when they leave the listing window.
+        new={**old['records'],**new}
     if old is not None:
         prior=old['records']; generation=old['generation']+1
         for k in sorted(prior.keys()|new.keys()):
@@ -113,7 +107,12 @@ def observe(name,fetch,ledger,root=ROOT,documents=False):
             if a==b: continue
             if documents and (not b or not b['relevant'] or (a and a['sha256']==b['sha256'])): continue
             kind='Document candidate' if documents else 'New candidate' if a is None else 'Missing candidate — not confirmed withdrawal' if b is None else 'Observed revision'
-            enqueue(ledger,kind,dict(authority=name,previous=a,revised=b,source=(b or a).get('source',''),review='Unverified observation; check official legal evidence'),[name,generation,k,a,b])
+            if documents:
+                # Same PDF may appear in both FSSAI listings. Keep old ledger IDs intact.
+                if any(m['kind']=='Document candidate' and (m['body'].get('revised') or {}).get('sha256')==b['sha256'] for m in ledger['messages'].values()): continue
+                key=['FSSAI document',b['sha256']]
+            else: key=[name,generation,k,a,b]
+            enqueue(ledger,kind,dict(authority=name,previous=a,revised=b,source=(b or a).get('source',''),review='Unverified observation; check official legal evidence'),key)
         if prior==new: return
     else: generation=0
     # Persist queue and snapshot together in the same Git commit before delivery.
@@ -158,6 +157,7 @@ def main():
         enqueue(ledger,'TEST ONLY',{'authority':'Demo','status':'Connectivity test, not an MRL change'},['test',now()]); checkpoint()
     else:
         health(ledger,'FSSAI coverage','Notification pagination not verified; compendium parser supports 213-entry layout only')
+        health(ledger,'FSSAI freshness','Pinned compendium is historical reference only; latest legal limits require Gazette review')
         for name,fn,docs in [('EU',eu_source,False),('Codex',codex_source,False),('FSSAI',fssai_source,False)]+[(n,lambda n=n,u=u:document_source(n,u),True) for n,u in eu.SOURCES.items() if n.startswith('FSSAI')]:
             observe(name,fn,ledger,documents=docs); checkpoint(); print(name,'checked',flush=True)
     print(deliver(ledger,checkpoint))
