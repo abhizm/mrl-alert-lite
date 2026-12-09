@@ -126,29 +126,60 @@ def persist():
     subprocess.run(['git','add','state'],check=True)
     if subprocess.run(['git','diff','--cached','--quiet']).returncode==1:
         subprocess.run(['git','commit','-m','Persist MRL observation and delivery state'],check=True); subprocess.run(['git','push'],check=True)
-def payload(m):
-    b=m['body']; lines=[m['kind'], 'Alert ID: '+m['id'][:16]]
-    for k in ('authority','status','review','source'): 
-        if b.get(k): lines.append(k+': '+str(b[k]))
-    for label in ('previous','revised'):
-        if label in b:
-            r=b[label]; lines.append(label.upper()+': '+('Not observed' if r is None else '\n'.join(f'{k}: {r[k]}' for k in ('pesticide','commodity','mrl','unit','effective_date','reference','category','source') if r.get(k))))
-    for label in ('previous','revised'):
-        r=b.get(label)
-        if r and r.get('variants'): lines.append(label+' variants: '+canonical(r['variants'])[:3000])
-    return {'type':'message','attachments':[{'contentType':'application/vnd.microsoft.card.adaptive','contentUrl':None,'content':{'type':'AdaptiveCard','version':'1.2','body':[{'type':'TextBlock','text':'MRL Alert Lite — '+m['kind'],'weight':'Bolder','wrap':True},{'type':'TextBlock','text':'\n'.join(lines)[:12000],'wrap':True},{'type':'TextBlock','text':'Not a confirmed legal revision. Verify before changing laboratory specifications.','wrap':True}]}}]}
-def deliver(ledger,save_commit,post=requests.post,url=None):
+def clean(v):
+    return ' '.join(str(v or 'Unknown').split())
+
+def summary(m):
+    b=m['body']; a=b.get('previous') or {}; r=b.get('revised') or {}; x=r or a
+    authority=clean(b.get('authority'))
+    if m['kind'] in ('Monitoring failure','TEST ONLY'):
+        return f"{authority}: {clean(b.get('status'))}"
+    if m['kind']=='Document candidate':
+        return f"{authority}: {clean(x.get('reference'))} — {clean(x.get('category'))}; manual review; effective: {clean(x.get('effective_date'))}"
+    def limit(v):
+        return f"{clean(v.get('mrl'))} {clean(v.get('unit'))}" if v else 'Not observed'
+    return f"{authority} | {clean(x.get('pesticide') or x.get('pesticide_residue_name'))} | {clean(x.get('commodity') or x.get('product_name'))} | {limit(a)} → {limit(r)} | {m['kind']} | effective: {clean(x.get('effective_date'))}"
+
+def write_report(messages,root=ROOT):
+    batch=digest([m['id'] for m in messages])
+    path=root/'reports'/(batch+'.md'); path.parent.mkdir(parents=True,exist_ok=True)
+    lines=['# MRL Alert Lite — observation report','', 'Not confirmed legal revisions. Verify official evidence before updating LIMS.','']
+    for i,m in enumerate(messages,1):
+        lines.extend([f"## {i}. {summary(m)}",'', 'Observed: '+m['created'], 'Alert ID: '+m['id'], 'Official source: '+clean(m['body'].get('source')), ''])
+    path.write_text('\n'.join(lines),encoding='utf-8')
+    return batch,path
+
+def payload(messages,report_url):
+    counts={}
+    for m in messages:
+        a=clean(m['body'].get('authority')); counts[a]=counts.get(a,0)+1
+    lines=[f"{len(messages)} observations / warnings", ', '.join(f'{k}: {v}' for k,v in sorted(counts.items()))]
+    for m in messages[:8]:
+        line=summary(m)[:550]
+        source=m['body'].get('source','')
+        if urlsplit(source).scheme=='https' and urlsplit(source).hostname in FH|{'codex.fao.org','api.datalake.sante.service.ec.europa.eu'}:
+            line+='\n[Official source]('+source+')'
+        lines.append(line)
+    if len(messages)>8: lines.append(f'{len(messages)-8} more — see complete report.')
+    return {'type':'message','attachments':[{'contentType':'application/vnd.microsoft.card.adaptive','contentUrl':None,'content':{'type':'AdaptiveCard','version':'1.2','body':[{'type':'TextBlock','text':'MRL Alert Lite — consolidated update','weight':'Bolder','wrap':True},{'type':'TextBlock','text':'\n\n'.join(lines),'wrap':True},{'type':'TextBlock','text':'Not confirmed legal revisions. Verify before changing laboratory specifications.','wrap':True}], 'actions':[{'type':'Action.OpenUrl','title':'Complete change report','url':report_url}]}}]}
+
+def deliver(ledger,save_commit,post=requests.post,url=None,root=ROOT,test_only=False):
     url=url or os.getenv('TEAMS_WEBHOOK_URL',''); u=urlsplit(url)
     if u.scheme!='https' or not u.hostname or u.username or u.password: raise ValueError('Missing or invalid Teams webhook')
-    for m in ledger['messages'].values():
-        if m['state']!='pending': continue
-        m['state']='uncertain'; save_commit()
-        try:
-            r=post(url,json=payload(m),timeout=30,allow_redirects=False)
-            m['state']='accepted' if 200<=r.status_code<300 else 'pending' if r.status_code==429 else 'uncertain' if r.status_code>=500 else 'rejected'
-        except requests.RequestException: m['state']='uncertain'
+    messages=[m for m in ledger['messages'].values() if m['state']=='pending' and (m['kind']=='TEST ONLY')==test_only]
+    if messages:
+        batch,path=write_report(messages,root)
+        repo=os.getenv('GITHUB_REPOSITORY','abhizm/mrl-alert-lite'); branch=os.getenv('GITHUB_REF_NAME','main')
+        report_url=f'https://github.com/{repo}/blob/{branch}/state/reports/{path.name}'
+        card=payload(messages,report_url)
+        for m in messages: m['state']='uncertain'; m['batch']=batch
         save_commit()
-        if m['state']=='pending': break # retry next run, no flood
+        try:
+            r=post(url,json=card,timeout=30,allow_redirects=False)
+            status='accepted' if 200<=r.status_code<300 else 'pending' if r.status_code==429 else 'uncertain' if r.status_code>=500 else 'rejected'
+        except requests.RequestException: status='uncertain'
+        for m in messages: m['state']=status
+        save_commit()
     return {s:sum(m['state']==s for m in ledger['messages'].values()) for s in ('pending','accepted','uncertain','rejected')}
 def main():
     p=ROOT/'ledger.json.gz'; ledger=load(p,{'messages':{},'issues':{}})
@@ -160,5 +191,5 @@ def main():
         health(ledger,'FSSAI freshness','Pinned compendium is historical reference only; latest legal limits require Gazette review')
         for name,fn,docs in [('EU',eu_source,False),('Codex',codex_source,False),('FSSAI',fssai_source,False)]+[(n,lambda n=n,u=u:document_source(n,u),True) for n,u in eu.SOURCES.items() if n.startswith('FSSAI')]:
             observe(name,fn,ledger,documents=docs); checkpoint(); print(name,'checked',flush=True)
-    print(deliver(ledger,checkpoint))
+    print(deliver(ledger,checkpoint,test_only='--test' in sys.argv))
 if __name__=='__main__': main()
