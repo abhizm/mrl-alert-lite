@@ -1,0 +1,55 @@
+name: Resend 9 December MRL summary
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mrl-alert-lite
+  cancel-in-progress: false
+jobs:
+  resend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Configure Git
+        run: |
+          git config user.name 'MRL Alert Lite Bot'
+          git config user.email 'mrl-alert-lite@users.noreply.github.com'
+      - name: Send one historical summary
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import alert, datetime, os, requests
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          marker=Path('state/resend-2026-12-09.json')
+          if marker.exists():
+              print('Resend already attempted; inspect marker before any retry.')
+              raise SystemExit(0)
+          ledger=alert.load(Path('state/ledger.json.gz'),{})
+          tz=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
+          messages=[m for m in ledger['messages'].values() if m['state']=='accepted' and m['kind']=='Observed revision' and m['body'].get('authority')=='Codex' and datetime.datetime.fromisoformat(m['created']).astimezone(tz).date().isoformat()=='2026-12-09']
+          if len(messages)!=46: raise ValueError(f'Expected 46 observations; found {len(messages)}')
+          url=os.environ['TEAMS_WEBHOOK_URL']; u=urlsplit(url)
+          if u.scheme!='https' or not u.hostname or u.username or u.password: raise ValueError('Invalid webhook')
+          batch,path=alert.write_report(messages)
+          link=f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/blob/main/state/reports/{path.name}'
+          card=alert.payload(messages,link)
+          card['attachments'][0]['content']['body'][0]['text']='MRL Alert Lite — 9 December historical summary (resend)'
+          alert.save(marker,{'status':'uncertain','count':len(messages),'batch':batch}); alert.persist()
+          try:
+              r=requests.post(url,json=card,timeout=30,allow_redirects=False)
+          except requests.RequestException:
+              raise SystemExit('Delivery uncertain; do not retry automatically')
+          status='accepted' if 200<=r.status_code<300 else 'not confirmed'
+          alert.save(marker,{'status':status,'count':len(messages),'batch':batch,'http_status':r.status_code}); alert.persist()
+          if status!='accepted': raise SystemExit('Webhook acceptance not confirmed; inspect marker')
+          print('One consolidated summary accepted by webhook')
+          PY
